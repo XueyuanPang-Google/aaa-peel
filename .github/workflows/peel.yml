@@ -15,6 +15,9 @@ on:
       src_name:
         description: '原始文件名（仅用于日志）'
         required: false
+      src_asset:
+        description: '直接从 release 取：<tag>/<文件名>（优先于 src_url）'
+        required: false
 
 permissions:
   contents: write
@@ -31,11 +34,23 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: 获取源文件
-        if: ${{ inputs.src_url != '' }}
+        if: ${{ inputs.src_url != '' || inputs.src_asset != '' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SRC_ASSET: ${{ inputs.src_asset }}
+          SRC_URL: ${{ inputs.src_url }}
         run: |
           set -e
-          echo "源: ${{ inputs.src_name }}"
-          curl -fSL --retry 3 --retry-delay 2 -o aaa.zip "${{ inputs.src_url }}"
+          if [ -n "$SRC_ASSET" ]; then
+            TAG="${SRC_ASSET%%/*}"; NAME="${SRC_ASSET#*/}"
+            echo "从 release 取: $TAG / $NAME"
+            mkdir -p dl
+            gh release download "$TAG" --repo "${{ github.repository }}" --pattern "$NAME" --dir dl --clobber
+            mv dl/* aaa.zip
+          else
+            echo "从 URL 取: $SRC_URL"
+            curl -fSL --retry 3 --retry-delay 2 -o aaa.zip "$SRC_URL"
+          fi
           ls -l aaa.zip
 
       - name: 环境自检
@@ -84,7 +99,7 @@ jobs:
             || gh release create carry --repo "$REPO" --title "接力暂存" --notes "逐层剥离的中转层，跑完可删"
           gh release upload carry carry.bin --repo "$REPO" --clobber
           gh workflow run peel.yml --repo "$REPO" --ref main \
-            -f src_url="https://github.com/$REPO/releases/download/carry/carry.bin" \
+            -f src_asset="carry/carry.bin" \
             -f src_name="carry.bin"
           echo "已派发下一棒"
 
