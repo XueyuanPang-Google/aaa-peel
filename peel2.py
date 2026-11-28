@@ -277,13 +277,63 @@ def seven_single(mv):
 
 
 # ------------------------------------------------------------------ 7z：子进程兜底
-def proc_single(buf, workdir: str, sz: str, threads: int):
-    stage = os.path.join(workdir, "cur.bin")
+def _list_single(stage: str, sz: str):
+    """7z l -slt：返回 (条目数, 单条目解压后大小)；不是单文件就返回 (n, None)"""
+    r = subprocess.run([sz, "l", "-slt", "-p", stage], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    if r.returncode != 0:
+        return -1, None
+    files, size, name = 0, None, None
+    for line in r.stdout.decode("utf-8", "replace").splitlines():
+        if line.startswith("Path = "):
+            files += 1          # 首行的 Path 是归档自身，下面会减掉
+            name = line[7:]
+        elif line.startswith("Size = "):
+            try:
+                size = int(line[7:])
+            except ValueError:
+                pass
+    files -= 1
+    return files, (size if files == 1 else None), name
+
+
+def proc_single(buf, workdir: str, sz: str, threads: int, stage_dir: str | None = None):
+    # 大层落盘到真实磁盘（stage_dir），不放 tmpfs，避免吃掉两倍内存
+    stage = os.path.join(stage_dir or workdir, "cur.bin")
     out = os.path.join(workdir, "out")
     shutil.rmtree(out, ignore_errors=True)
     os.makedirs(out, exist_ok=True)
     with open(stage, "wb") as f:
         f.write(buf)
+
+    n, usize, inner = _list_single(stage, sz)
+    if n == 1 and usize:
+        # 单条目：-so 直接吐到内存，省一次「解出 1GB → 再读回 1GB」
+        bufout = bytearray(usize)
+        mv = memoryview(bufout)
+        pos = 0
+        proc = subprocess.Popen(
+            [sz, "e", stage, "-so", "-bso0", "-bb0", "-bsp0", "-p", f"-mmt={max(1, threads)}"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        try:
+            while pos < usize:
+                got = proc.stdout.readinto(mv[pos:])
+                if not got:
+                    break
+                pos += got
+        finally:
+            proc.stdout.close()
+            proc.wait()
+        shutil.rmtree(out, ignore_errors=True)
+        try:
+            os.remove(stage)
+        except OSError:
+            pass
+        if pos == usize:
+            return ("next", mv, (inner or "x").split("/")[-1].split("\\")[-1])
+        shutil.rmtree(workdir, ignore_errors=True)
+        return ("not-archive", None, None)
+
     rc = subprocess.run(
         [sz, "x", stage, f"-o{out}", "-y", "-bso0", "-bb0", "-bsp0", "-p", f"-mmt={max(1, threads)}"],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
@@ -339,6 +389,9 @@ def main() -> int:
 
     sz = find_7z()
     pool = ThreadPoolExecutor(max_workers=max(2, args.threads))
+    # 大层的暂存放真实磁盘（/tmp），不放 tmpfs——tmpfs 就是内存
+    staging = os.path.join(os.environ.get("TMPDIR") or "/tmp", "peel-stage")
+    os.makedirs(staging, exist_ok=True)
     stat = os.stat(args.src)
     t0 = time.time()
     log(f"入口 : {args.src} ({stat.st_size} B)")
@@ -411,7 +464,7 @@ def main() -> int:
                 reason = "no-7z"
                 break
             fallback += 1
-            res = proc_single(buf, work, sz, args.threads)
+            res = proc_single(buf, work, sz, args.threads, staging)
 
         st[2] += time.perf_counter() - ts
         kind, data, nm = res
