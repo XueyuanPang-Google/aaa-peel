@@ -42,11 +42,11 @@ jobs:
         run: |
           set -e
           if [ -n "$SRC_ASSET" ]; then
-            TAG="${SRC_ASSET%%/*}"; NAME="${SRC_ASSET#*/}"
-            echo "从 release 取: $TAG / $NAME"
-            mkdir -p dl
-            gh release download "$TAG" --repo "${{ github.repository }}" --pattern "$NAME" --dir dl --clobber
-            mv dl/* aaa.zip
+            TAG="${SRC_ASSET%%/*}"
+            echo "从 release 取最大的资产: $TAG"
+            ID=$(gh api "repos/${{ github.repository }}/releases/tags/$TAG" --jq '.assets | sort_by(-.size) | .[0].id')
+            echo "asset id = $ID"
+            gh api "repos/${{ github.repository }}/releases/assets/$ID" -H "Accept: application/octet-stream" > aaa.zip
           else
             echo "从 URL 取: $SRC_URL"
             curl -fSL --retry 3 --retry-delay 2 -o aaa.zip "$SRC_URL"
@@ -99,7 +99,7 @@ jobs:
             || gh release create carry --repo "$REPO" --title "接力暂存" --notes "逐层剥离的中转层，跑完可删"
           gh release upload carry carry.bin --repo "$REPO" --clobber
           gh workflow run peel.yml --repo "$REPO" --ref main \
-            -f src_asset="carry/carry.bin" \
+            -f src_asset="carry" \
             -f src_name="carry.bin"
           echo "已派发下一棒"
 
