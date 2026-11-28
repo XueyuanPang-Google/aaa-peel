@@ -85,6 +85,10 @@ class NotPeelable(Exception):
     pass
 
 
+ZIP_STATS: dict[int, int] = {}          # method -> 层数（0=store 8=deflate）
+ZIP_BYTES: dict[int, int] = {}
+
+
 def zip_single(mv):
     """返回 (name, payload) ；payload 是 memoryview（store）或 bytes（deflate）。
     不满足「单文件」或结构不认识就抛 NotPeelable。"""
@@ -118,6 +122,8 @@ def zip_single(mv):
     lfnl, lexl = struct.unpack_from("<HH", mv, lho + 26)
     start = lho + 30 + lfnl + lexl
     body = mv[start:start + csize]
+    ZIP_STATS[method] = ZIP_STATS.get(method, 0) + 1
+    ZIP_BYTES[method] = ZIP_BYTES.get(method, 0) + csize
     if method == 0:                       # store → 零拷贝
         return name, body
     if method == 8:                       # deflate → zlib（C 速度）
@@ -446,6 +452,9 @@ def main() -> int:
     for k, (n, b, s) in sorted(stats.items(), key=lambda x: -x[1][2]):
         mbps = (b / 1048576 / s) if s > 0 else 0
         log(f"{k:<8}{n:>8}{b:>18,}{s:>9.1f}s{mbps:>10.0f} MB/s")
+    log("zip method 分布: " + ", ".join(
+        f"method{m}×{n} ({ZIP_BYTES.get(m, 0) / 1073741824:.1f} GB)"
+        for m, n in sorted(ZIP_STATS.items())))
     log(f"产物   : {total:,} B")
     logf.close()
     return 0

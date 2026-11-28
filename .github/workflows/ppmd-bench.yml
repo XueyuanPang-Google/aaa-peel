@@ -1,0 +1,71 @@
+name: ppmd-bench
+
+on: workflow_dispatch
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 准备两个 7-Zip
+        run: |
+          set -e
+          echo "== 系统自带 =="
+          command -v 7z; 7z | head -2
+          echo "== 下载官方 26.00 =="
+          curl -sSL -o /tmp/7z.tar.xz https://www.7-zip.org/a/7z2600-linux-x64.tar.xz
+          mkdir -p /tmp/7z26 && tar -xf /tmp/7z.tar.xz -C /tmp/7z26 --strip-components=1
+          chmod +x /tmp/7z26/7zz
+          /tmp/7z26/7zz | head -2
+
+      - name: 计时（各跑 3 次）
+        run: |
+          run() {
+            local label="$1"; shift
+            for i in 1 2 3; do
+              rm -rf /tmp/o
+              t0=$(date +%s%3N)
+              "$@" >/dev/null 2>&1
+              t1=$(date +%s%3N)
+              echo "$label run$i: $((t1 - t0)) ms"
+            done
+          }
+          run "p7zip(系统)" 7z x ppmd-test.7z -o/tmp/o -y -bso0 -bsp0
+          run "7zz(26.00)" /tmp/7z26/7zz x ppmd-test.7z -o/tmp/o -y -bso0 -bsp0
+          echo "== 校验 =="
+          rm -rf /tmp/o && /tmp/7z26/7zz x ppmd-test.7z -o/tmp/o -y -bso0 -bsp0 >/dev/null
+          sha256sum /tmp/o/rand.bin
+          echo "期望 76e313940346a2340d9094b42e8211b0479b31e886b8d42de238afb2e5dfad3f"
+
+      - name: pyppmd 对比
+        run: |
+          python3 -m pip install --quiet pyppmd
+          python3 - <<'PY'
+          import struct, sys, time
+          sys.path.insert(0, ".")
+          import pyppmd
+          from peel2 import _decode, _streams_info
+          mv = memoryview(open("ppmd-test.7z", "rb").read())
+          noff, nsize = struct.unpack_from("<QQ", mv, 12)
+          hdr = mv[32+noff:32+noff+nsize]
+          if hdr[0] == 0x17:
+              pos, sizes, coders = _streams_info(hdr, 1)
+              hdr = _decode(mv[32+pos:32+pos+sizes[0]], coders[0])
+          i = 1
+          while hdr[i] != 0x04:
+              i += 1
+          pos, sizes, coders = _streams_info(hdr, i+1)
+          cid, props = coders[0]
+          pack = bytes(mv[32+pos:32+pos+sizes[0]])
+          order = props[0]
+          mem = struct.unpack_from("<I", props, 1)[0]
+          print(f"coder={cid.hex()} order={order} mem={mem}")
+          for k in range(3):
+              t0 = time.perf_counter()
+              out = pyppmd.Ppmd7Decoder(order, mem).decode(pack, 16*1024*1024)
+              print(f"pyppmd run{k+1}: {time.perf_counter()-t0:.2f} s  len={len(out)}")
+          import hashlib
+          print("sha256", hashlib.sha256(out).hexdigest())
+          PY

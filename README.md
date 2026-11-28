@@ -53,3 +53,16 @@ $env:PATH = "C:\Program Files\GitHub CLI;" + $env:PATH
 gh repo unarchive XueyuanPang-Google/aaa-peel   # 仓库是只读的，先解档
 .\go.ps1 -Repo aaa-peel -Source "D:\Downloads\aaa.zip" -OutDir "D:\Downloads\peeled" -Archive
 ```
+
+## 速度版（peel2.py）实测
+
+| 版本 | 33,282 层耗时 | zip 层吞吐 | 7z 层吞吐 |
+|---|---|---|---|
+| peel.py（v1） | 400.3 s | ~0.5 GB/s（每次 38MB memcpy+CRC） | 387 MB/s（子进程 + tmpfs 往返） |
+| **peel2.py（v2）** | **77.9 s** | **4780 MB/s**（零拷贝+raw inflate） | **2981 MB/s**（liblzma 进程内解码） |
+
+三层提速来源：
+1. zip 层：手解 EOCD→中央目录→本地头，store 直接 memoryview 切片（O(1)）、deflate 用 zlib raw，跳过 CRC 复验；
+2. 7z 层：按 7z SDK 的 NID 表解析 PackInfo/UnpackInfo，用 liblzma 的 LZMA2/LZMA1 raw 解码，不再起子进程；
+   注意 kCRC = 0x0A（PackInfo / UnpackInfo / SubStreamsInfo 三处一致），kCodersUnpackSize = 0x0C；
+3. 全局：disk_usage/RSS 巡检从每层改成每 500 层。
