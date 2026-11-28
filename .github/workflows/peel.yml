@@ -1,0 +1,110 @@
+name: peel-nested
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'aaa.zip'
+      - 'peel2.py'
+      - 'peel.sh'
+      - '.github/workflows/peel.yml'
+  workflow_dispatch:
+    inputs:
+      max_depth:
+        description: '最大嵌套层数'
+        default: '50000'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: peel-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  peel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 环境自检（7z / python / 核数 / 内存）
+        run: |
+          set -e
+          if ! command -v 7z >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq p7zip-full || sudo apt-get install -y -qq 7zip
+          fi
+          command -v 7z
+          python3 --version
+          nproc
+          free -m | head -2
+          ls -l aaa.zip
+
+      - name: 内存文件系统（tmpfs）—— 临时盘只给 1G，解完一层删一层
+        run: |
+          set -e
+          sudo mkdir -p /mnt/ram
+          sudo mount -t tmpfs -o size=1g,mode=777 tmpfs /mnt/ram
+          df -h /mnt/ram
+
+      - name: 逐层剥离（零拷贝 + 原生 7z 解码）
+        env:
+          MAX_DEPTH: ${{ inputs.max_depth || '50000' }}
+        run: |
+          set -o pipefail
+          THREADS=$(nproc)
+          echo "threads=$THREADS"
+          python3 -u peel2.py aaa.zip out /mnt/ram \
+            --max-depth "${MAX_DEPTH:-50000}" \
+            --threads "$THREADS" \
+            --max-layer-mb 2048 \
+            --max-rss-mb 6000 \
+            --min-free-mb 256 \
+            --log peel.log 2>&1 | tee -a peel.stdout.log
+
+      - name: 汇总
+        if: always()
+        run: |
+          echo "===== peel.log ====="
+          tail -60 peel.log 2>/dev/null || tail -60 peel.stdout.log 2>/dev/null || echo "（无日志）"
+          echo "===== 产物 ====="
+          du -sh out 2>/dev/null || true
+          find out -type f -printf '%14s  %p\n' 2>/dev/null | sort -nr | head -30 || true
+          echo "===== sha256 ====="
+          find out -type f -exec sha256sum {} \; 2>/dev/null | head -30 || true
+
+      - name: 打包产物
+        if: always()
+        run: |
+          if [ -d out ] && [ -n "$(ls -A out 2>/dev/null)" ]; then
+            tar -cf out.tar -C out .
+            ls -l out.tar
+          fi
+          ls -la
+
+      - name: 上传 Actions artifact（保留 7 天）
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: peel-result
+          path: |
+            out
+            peel.log
+            peel.stdout.log
+            out.tar
+          retention-days: 7
+          if-no-files-found: warn
+
+      - name: 发布 release 资产（公开可下载）
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: peel-${{ github.run_number }}
+          name: peel 结果 #${{ github.run_number }}
+          body: |
+            自动逐层剥离结果：层数 / 耗时 / 格式分布见 `peel.log`，完整产物在 `out.tar`。
+          files: |
+            out.tar
+            peel.log
+          fail_on_unmatched_files: false
