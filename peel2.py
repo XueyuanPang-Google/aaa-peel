@@ -470,8 +470,12 @@ def main() -> int:
         kind, data, nm = res
 
         if kind == "next":
-            if depth <= 2 or depth % 2000 == 0:
-                log(f"L{depth:<6} {fmt:<6} {size:>12,} B  ->  {nm}")
+            if depth <= 3 or size >= 64 << 20 or depth % 50 == 0:
+                el = time.perf_counter() - ts
+                rate = (size / 1048576 / el) if el > 0 else 0
+                total_el = time.time() - t0
+                log(f"L{depth:<6} {fmt:<6} {size:>12,} B  {rate:6.2f} MB/s  "
+                    f"本层 {el:6.1f}s  累计 {total_el/60:6.1f}min  ->  {nm}")
             buf = data if isinstance(data, memoryview) else memoryview(data)
             if nm:
                 name = nm
