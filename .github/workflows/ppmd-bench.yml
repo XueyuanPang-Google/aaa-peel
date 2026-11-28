@@ -15,8 +15,16 @@ jobs:
           echo "== 系统自带 =="
           command -v 7z; 7z | head -2
           echo "== 下载官方 26.00 =="
-          curl -sSL -o /tmp/7z.tar.xz https://www.7-zip.org/a/7z2600-linux-x64.tar.xz
-          mkdir -p /tmp/7z26 && tar -xf /tmp/7z.tar.xz -C /tmp/7z26 --strip-components=1
+          for u in \
+            https://www.7-zip.org/a/7z2600-linux-x64.tar.xz \
+            https://github.com/ip7z/7zip/releases/download/26.00/7z2600-linux-x64.tar.xz ; do
+            if curl -fSL --retry 2 -o /tmp/7z.tar.xz "$u"; then echo "OK $u"; break; fi
+          done
+          ls -l /tmp/7z.tar.xz
+          file /tmp/7z.tar.xz || true
+          tar -tJf /tmp/7z.tar.xz | head -5
+          mkdir -p /tmp/7z26 && tar -xJf /tmp/7z.tar.xz -C /tmp/7z26 --strip-components=1
+          ls -l /tmp/7z26 | head -10
           chmod +x /tmp/7z26/7zz
           /tmp/7z26/7zz | head -2
 
