@@ -201,7 +201,7 @@ def _streams_info(buf, i: int):
                 if tid == 0x0C:                           # kCodersUnpackSize
                     for _ in range(n):
                         _, i = _num(buf, i)
-                elif tid == 0x0D:                         # kCRC：跳过
+                elif tid == 0x0A:                         # kCRC：跳过
                     allx = buf[i]
                     i += 1
                     if allx:
