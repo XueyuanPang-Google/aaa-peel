@@ -320,6 +320,9 @@ def main() -> int:
     ap.add_argument("--min-free-mb", type=int, default=256)
     ap.add_argument("--threads", type=int, default=os.cpu_count() or 2)
     ap.add_argument("--no-native", action="store_true", help="7z 层强制走子进程")
+    ap.add_argument("--max-seconds", type=int, default=0,
+                    help="时间预算；超时就停手并在 --carry-out 处留一份当前层，供下一棒接力")
+    ap.add_argument("--carry-out", default=None, help="接力文件的落点（如 carry.bin）")
     ap.add_argument("--log", default=None)
     args = ap.parse_args()
 
@@ -361,6 +364,9 @@ def main() -> int:
         size = len(buf)
         if size > args.max_layer_mb * 1024 * 1024:
             reason = "layer-too-big"
+            break
+        if args.max_seconds and time.time() - t0 > args.max_seconds:
+            reason = "time-budget"
             break
         if depth % 500 == 1:
             if shutil.disk_usage(work).free < args.min_free_mb * 1048576:
@@ -424,6 +430,16 @@ def main() -> int:
     log("-" * 70)
     data_bytes = bytes(buf)
     del buf
+
+    if reason == "time-budget" and args.carry_out:
+        with open(args.carry_out, "wb") as f:
+            f.write(data_bytes)
+        log(f"接力：已剥 {depth} 层，当前层 {len(data_bytes):,} B 存入 {args.carry_out}，下一棒继续")
+        pool.shutdown(wait=True)
+        shutil.rmtree(work, ignore_errors=True)
+        logf.close()
+        print("CARRY " + args.carry_out, flush=True)
+        return 0
 
     if reason == "land":
         stage = os.path.join(work, "final.bin")

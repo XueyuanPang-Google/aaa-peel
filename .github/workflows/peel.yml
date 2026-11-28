@@ -10,7 +10,7 @@ on:
         description: '最大嵌套层数'
         default: '100000'
       src_url:
-        description: '源文件下载地址（Worker 签名链接，留空则用仓库里的 aaa.zip）'
+        description: '源文件下载地址（留空则用仓库里的 aaa.zip）'
         required: false
       src_name:
         description: '原始文件名（仅用于日志）'
@@ -20,7 +20,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: peel-${{ github.ref }}
+  group: peel-chain
   cancel-in-progress: false
 
 jobs:
@@ -37,7 +37,6 @@ jobs:
           echo "源: ${{ inputs.src_name }}"
           curl -fSL --retry 3 --retry-delay 2 -o aaa.zip "${{ inputs.src_url }}"
           ls -l aaa.zip
-          sha256sum aaa.zip
 
       - name: 环境自检
         run: |
@@ -51,31 +50,46 @@ jobs:
         run: |
           set -e
           sudo mkdir -p /mnt/ram
-          sudo mount -t tmpfs -o size=1g,mode=777 tmpfs /mnt/ram
+          sudo mount -t tmpfs -o size=4g,mode=777 tmpfs /mnt/ram
           df -h /mnt/ram
 
-      - name: 逐层剥离（零拷贝 + 原生 7z 解码）
+      - name: 逐层剥离（带时间预算，到点自动接力）
         env:
           MAX_DEPTH: ${{ inputs.max_depth || '100000' }}
+          MAX_SECONDS: '19200'
         run: |
           set -o pipefail
           python3 -u peel2.py aaa.zip out /mnt/ram \
             --max-depth "${MAX_DEPTH:-100000}" \
             --threads "$(nproc)" \
-            --log peel.log 2>&1 | tee -a peel.stdout.log
+            --max-seconds "$MAX_SECONDS" \
+            --carry-out carry.bin \
+            --log peel.log 2>&1 | tee peel.stdout.log
 
       - name: 汇总
         if: always()
         run: |
-          echo "===== peel.log ====="
-          tail -40 peel.log 2>/dev/null || echo "（无日志）"
-          echo "===== 产物 ====="
-          find out -type f -printf '%14s  %p\n' 2>/dev/null | sort -nr | head -20 || true
-          echo "===== sha256 ====="
-          find out -type f -exec sha256sum {} \; 2>/dev/null | head -20 || true
+          tail -30 peel.log 2>/dev/null || echo "（无日志）"
+          ls -l carry.bin 2>/dev/null || true
+
+      - name: 接力（把当前层交下一棒）
+        id: carry
+        if: hashFiles('carry.bin') != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          REPO="${{ github.repository }}"
+          gh release view carry --repo "$REPO" >/dev/null 2>&1 \
+            || gh release create carry --repo "$REPO" --title "接力暂存" --notes "逐层剥离的中转层，跑完可删"
+          gh release upload carry carry.bin --repo "$REPO" --clobber
+          gh workflow run peel.yml --repo "$REPO" --ref main \
+            -f src_url="https://github.com/$REPO/releases/download/carry/carry.bin" \
+            -f src_name="carry.bin"
+          echo "已派发下一棒"
 
       - name: 打包产物
-        if: always()
+        if: hashFiles('carry.bin') == ''
         run: |
           if [ -d out ] && [ -n "$(ls -A out 2>/dev/null)" ]; then
             tar -cf out.tar -C out . && ls -l out.tar
@@ -85,7 +99,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: peel-result
+          name: peel-result-${{ github.run_number }}
           path: |
             out
             peel.log
@@ -94,14 +108,14 @@ jobs:
           retention-days: 7
           if-no-files-found: warn
 
-      - name: 发布 release 资产
-        if: success()
+      - name: 发布最终产物
+        if: hashFiles('carry.bin') == '' && hashFiles('out.tar') != ''
         uses: softprops/action-gh-release@v2
         with:
           tag_name: peel-${{ github.run_number }}
-          name: peel 结果 #${{ github.run_number }}
+          name: peel 最终产物 #${{ github.run_number }}
           body: |
-            自动逐层剥离结果：层数 / 耗时 / 格式分布见 `peel.log`，产物在 `out.tar`。
+            逐层剥离完成。层数 / 耗时 / 格式分布见 `peel.log`。
           files: |
             out.tar
             peel.log
