@@ -3,16 +3,18 @@ name: peel-nested
 on:
   push:
     branches: [main]
-    paths:
-      - 'aaa.zip'
-      - 'peel2.py'
-      - 'peel.sh'
-      - '.github/workflows/peel.yml'
+    paths: ['aaa.zip']
   workflow_dispatch:
     inputs:
       max_depth:
         description: '最大嵌套层数'
-        default: '50000'
+        default: '100000'
+      src_url:
+        description: '源文件下载地址（Worker 签名链接，留空则用仓库里的 aaa.zip）'
+        required: false
+      src_name:
+        description: '原始文件名（仅用于日志）'
+        required: false
 
 permissions:
   contents: write
@@ -28,20 +30,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: 环境自检（7z / python / 核数 / 内存）
+      - name: 获取源文件
+        if: ${{ inputs.src_url != '' }}
         run: |
           set -e
-          if ! command -v 7z >/dev/null; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq p7zip-full || sudo apt-get install -y -qq 7zip
-          fi
-          command -v 7z
+          echo "源: ${{ inputs.src_name }}"
+          curl -fSL --retry 3 --retry-delay 2 -o aaa.zip "${{ inputs.src_url }}"
+          ls -l aaa.zip
+          sha256sum aaa.zip
+
+      - name: 环境自检
+        run: |
+          set -e
+          command -v 7z || true
+          7z | head -2 || true
           python3 --version
           nproc
-          free -m | head -2
-          ls -l aaa.zip
 
-      - name: 内存文件系统（tmpfs）—— 临时盘只给 1G，解完一层删一层
+      - name: 内存文件系统（tmpfs）
         run: |
           set -e
           sudo mkdir -p /mnt/ram
@@ -50,40 +56,32 @@ jobs:
 
       - name: 逐层剥离（零拷贝 + 原生 7z 解码）
         env:
-          MAX_DEPTH: ${{ inputs.max_depth || '50000' }}
+          MAX_DEPTH: ${{ inputs.max_depth || '100000' }}
         run: |
           set -o pipefail
-          THREADS=$(nproc)
-          echo "threads=$THREADS"
           python3 -u peel2.py aaa.zip out /mnt/ram \
-            --max-depth "${MAX_DEPTH:-50000}" \
-            --threads "$THREADS" \
-            --max-layer-mb 2048 \
-            --max-rss-mb 6000 \
-            --min-free-mb 256 \
+            --max-depth "${MAX_DEPTH:-100000}" \
+            --threads "$(nproc)" \
             --log peel.log 2>&1 | tee -a peel.stdout.log
 
       - name: 汇总
         if: always()
         run: |
           echo "===== peel.log ====="
-          tail -60 peel.log 2>/dev/null || tail -60 peel.stdout.log 2>/dev/null || echo "（无日志）"
+          tail -40 peel.log 2>/dev/null || echo "（无日志）"
           echo "===== 产物 ====="
-          du -sh out 2>/dev/null || true
-          find out -type f -printf '%14s  %p\n' 2>/dev/null | sort -nr | head -30 || true
+          find out -type f -printf '%14s  %p\n' 2>/dev/null | sort -nr | head -20 || true
           echo "===== sha256 ====="
-          find out -type f -exec sha256sum {} \; 2>/dev/null | head -30 || true
+          find out -type f -exec sha256sum {} \; 2>/dev/null | head -20 || true
 
       - name: 打包产物
         if: always()
         run: |
           if [ -d out ] && [ -n "$(ls -A out 2>/dev/null)" ]; then
-            tar -cf out.tar -C out .
-            ls -l out.tar
+            tar -cf out.tar -C out . && ls -l out.tar
           fi
-          ls -la
 
-      - name: 上传 Actions artifact（保留 7 天）
+      - name: 上传 artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -96,14 +94,14 @@ jobs:
           retention-days: 7
           if-no-files-found: warn
 
-      - name: 发布 release 资产（公开可下载）
+      - name: 发布 release 资产
         if: success()
         uses: softprops/action-gh-release@v2
         with:
           tag_name: peel-${{ github.run_number }}
           name: peel 结果 #${{ github.run_number }}
           body: |
-            自动逐层剥离结果：层数 / 耗时 / 格式分布见 `peel.log`，完整产物在 `out.tar`。
+            自动逐层剥离结果：层数 / 耗时 / 格式分布见 `peel.log`，产物在 `out.tar`。
           files: |
             out.tar
             peel.log
