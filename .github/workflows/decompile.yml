@@ -1,0 +1,141 @@
+name: decompile
+
+on:
+  workflow_dispatch:
+    inputs:
+      src_url:
+        description: '目标 exe 的下载地址'
+        required: true
+      src_name:
+        description: '文件名'
+        required: false
+        default: 'target.exe'
+
+permissions:
+  contents: write
+
+jobs:
+  decompile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 取目标文件
+        run: |
+          set -e
+          curl -fSL --retry 3 -o target.exe "${{ inputs.src_url }}"
+          ls -l target.exe
+          sha256sum target.exe
+          file target.exe || true
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: 安装 ilspycmd
+        run: |
+          set -e
+          dotnet tool install -g ilspycmd
+          echo "$HOME/.dotnet/tools" >> $GITHUB_PATH
+          export PATH="$PATH:$HOME/.dotnet/tools"
+          ilspycmd --version || true
+
+      - name: 基本信息
+        run: |
+          set -e
+          echo "===== 字符串线索 ====="
+          strings -n 6 target.exe | grep -iE "ppmd|7z|lzma|sharpcompress|sevenzip|compress|nestzip|password|zip" | sort -u | head -60 || true
+          echo "===== 内嵌 PE 候选 ====="
+          python3 - <<'PY'
+          data = open("target.exe","rb").read()
+          offs, i = [], data.find(b"MZ")
+          while i != -1 and len(offs) < 40:
+              if i + 0x40 <= len(data):
+                  pe = int.from_bytes(data[i+0x3c:i+0x40], "little")
+                  if 0x40 < pe < 0x1000 and data[i+pe:i+pe+4] == b"PE\\x00\\x00":
+                      offs.append(i)
+              i = data.find(b"MZ", i + 1)
+          print("候选 PE 数:", len(offs))
+          for n, o in enumerate(offs[:10]):
+              print(f"  #{n} @0x{o:x}")
+          PY
+
+      - name: 反编译（整程序集 → 工程）
+        continue-on-error: true
+        run: |
+          export PATH="$PATH:$HOME/.dotnet/tools"
+          mkdir -p out
+          ilspycmd -l c target.exe > out/types.txt 2> out/types.err || true
+          echo "--- 类型列表（前 40 行）---"; head -40 out/types.txt || true
+          echo "--- 错误 ---"; head -20 out/types.err || true
+          ilspycmd -p -o out/src target.exe > out/decompile.log 2>&1 || true
+          tail -20 out/decompile.log || true
+          find out/src -name "*.cs" 2>/dev/null | wc -l
+
+      - name: 兜底（若是单文件打包，先抠出内层程序集）
+        if: always()
+        run: |
+          export PATH="$PATH:$HOME/.dotnet/tools"
+          if [ -d out/src ] && [ "$(find out/src -name '*.cs' | wc -l)" -gt 0 ]; then
+            echo "已有源码，跳过"; exit 0
+          fi
+          python3 - <<'PY'
+          import os
+          data = open("target.exe","rb").read()
+          os.makedirs("carved", exist_ok=True)
+          offs, i, n = [], data.find(b"MZ"), 0
+          while i != -1:
+              if i + 0x40 <= len(data):
+                  pe = int.from_bytes(data[i+0x3c:i+0x40], "little")
+                  if 0x40 < pe < 0x1000 and data[i+pe:i+pe+4] == b"PE\x00\x00":
+                      offs.append(i)
+              i = data.find(b"MZ", i + 1)
+          print("carve:", len(offs))
+          for k, o in enumerate(offs):
+              open(f"carved/c{k}.bin","wb").write(data[o:])
+          PY
+          for f in carved/*.bin; do
+            [ -f "$f" ] || continue
+            d="out/carved_$(basename $f .bin)"
+            ilspycmd -p -o "$d" "$f" >/dev/null 2>&1 || true
+          done
+          find out -name "*.cs" | wc -l
+
+      - name: 打包
+        if: always()
+        run: |
+          tar -czf decompiled.tgz out carved 2>/dev/null || tar -czf decompiled.tgz out || true
+          ls -l decompiled.tgz 2>/dev/null || true
+
+      - name: 摘要
+        if: always()
+        run: |
+          echo "===== 源码统计 ====="
+          find out -name "*.cs" 2>/dev/null | wc -l
+          echo "===== 最大的 20 个源文件 ====="
+          find out -name "*.cs" -printf '%s\t%p\n' 2>/dev/null | sort -nr | head -20 || true
+
+      - name: 上传 artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: decompiled
+          path: |
+            out
+            carved
+            decompiled.tgz
+          retention-days: 7
+          if-no-files-found: warn
+
+      - name: 发布到 release
+        if: always()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: decompiled-${{ github.run_number }}
+          name: 反编译结果 #${{ github.run_number }}
+          body: |
+            目标：${{ inputs.src_name }}
+            反编译产物见 `decompiled.tgz`。
+          files: decompiled.tgz
+          fail_on_unmatched_files: false
